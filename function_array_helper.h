@@ -36,12 +36,14 @@
 #define LUA_INLINE ForceInline
 #endif
 
-#define MAKE_LUA_NS_IMPL(module) lua_ns_##module
-#define MAKE_LUA_NS(module) MAKE_LUA_NS_IMPL(module)
-#define LUA_NAMESPACE MAKE_LUA_NS(LUA_MODULE)
+#define MAKE_LUA_DETAIL_IMPL(module) Detail_##module
+#define MAKE_LUA_DETAIL(module) MAKE_LUA_DETAIL_IMPL(module)
+#define LUA_DETAIL MAKE_LUA_DETAIL(LUA_MODULE)
+#define LUA_NAMESPACE
 
+namespace {
 namespace LUA_NAMESPACE {
-namespace Detail {
+namespace LUA_DETAIL {
 
 template<std::size_t N>
 struct LuaFunction {
@@ -103,10 +105,10 @@ constexpr auto make_lua_functions_array() {
 static constexpr auto COUNTER_OFFSET = __COUNTER__ + 1;
 #define TAG_STRUCT(COUNTER) \
 	using prev_element = std::conditional_t< \
-		COUNTER != LUA_NAMESPACE::Detail::COUNTER_OFFSET, \
-				/* "COUNTER - Detail::COUNTER_OFFSET - 1" is always evaluated, even if the condition is false, leading \
+		COUNTER != LUA_DETAIL::COUNTER_OFFSET, \
+				/* "COUNTER - LUA_DETAIL::COUNTER_OFFSET - 1" is always evaluated, even if the condition is false, leading \
 					to a compilation error when since the value would underflow, work around that */ \
-				LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNTER_OFFSET - (1 * COUNTER != LUA_NAMESPACE::Detail::COUNTER_OFFSET)>, \
+				LUA_DETAIL::LuaFunction<COUNTER - LUA_DETAIL::COUNTER_OFFSET - (1 * COUNTER != LUA_DETAIL::COUNTER_OFFSET)>, \
 				void \
 		>;
 
@@ -122,11 +124,12 @@ constexpr auto make_lua_functions_array() {
 
 #endif
 
-} // namespace Detail
+} // namespace LUA_DETAIL
 } // namespace LUA_NAMESPACE
+} // namespace
 
 #define GET_LUA_FUNCTIONS_ARRAY() \
-	LUA_NAMESPACE::Detail::make_lua_functions_array<COUNTER_MACRO>()
+	LUA_NAMESPACE::LUA_DETAIL::make_lua_functions_array<COUNTER_MACRO>()
 
 #define LUA_STATIC_FUNCTION(name) LUA_STATIC_FUNCTION_INT(name, COUNTER_MACRO)
 
@@ -134,7 +137,7 @@ constexpr auto make_lua_functions_array() {
 static LUA_INLINE int32_t MAKE_LUA_NAME(LUA_MODULE,name) \
 	(lua_State* const, duel* const); \
 template<> \
-struct LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNTER_OFFSET> { \
+struct LUA_DETAIL::LuaFunction<COUNTER - LUA_DETAIL::COUNTER_OFFSET> { \
 	TAG_STRUCT(COUNTER) \
 	static int32_t call(lua_State* L) { \
 		return MAKE_LUA_NAME(LUA_MODULE,name)(L, lua_get<duel*>(L)); \
@@ -149,7 +152,7 @@ static LUA_INLINE int32_t MAKE_LUA_NAME(LUA_MODULE,name) \
 static LUA_INLINE int32_t MAKE_LUA_NAME(LUA_MODULE,name) \
 	(lua_State* const, LUA_CLASS* const, duel* const); \
 template<> \
-struct LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNTER_OFFSET> { \
+struct LUA_DETAIL::LuaFunction<COUNTER - LUA_DETAIL::COUNTER_OFFSET> { \
 	TAG_STRUCT(COUNTER) \
 	static int32_t call(lua_State* L) { \
 		return MAKE_LUA_NAME(LUA_MODULE,name)(L, lua_get<LUA_CLASS*, true>(L, 1), lua_get<duel*>(L)); \
@@ -164,7 +167,7 @@ static LUA_INLINE int32_t MAKE_LUA_NAME(LUA_MODULE,name) \
 #define LUA_FUNCTION_EXISTING(name,...) LUA_FUNCTION_EXISTING_INT(name, COUNTER_MACRO, __VA_ARGS__)
 #define LUA_FUNCTION_EXISTING_INT(name, COUNTER, ...) \
 template<> \
-struct LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNTER_OFFSET> { \
+struct LUA_DETAIL::LuaFunction<COUNTER - LUA_DETAIL::COUNTER_OFFSET> { \
 	TAG_STRUCT(COUNTER) \
 	static constexpr luaL_Reg elem{#name,__VA_ARGS__}; \
 }
@@ -172,7 +175,7 @@ struct LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNT
 #define LUA_FUNCTION_ALIAS(name) LUA_FUNCTION_ALIAS_INT(name, COUNTER_MACRO)
 #define LUA_FUNCTION_ALIAS_INT(name, COUNTER) \
 template<> \
-struct LUA_NAMESPACE::Detail::LuaFunction<COUNTER - LUA_NAMESPACE::Detail::COUNTER_OFFSET> { \
+struct LUA_DETAIL::LuaFunction<COUNTER - LUA_DETAIL::COUNTER_OFFSET> { \
 	TAG_STRUCT(COUNTER) \
 	static constexpr luaL_Reg elem{#name,prev_element::elem.func}; \
 }
