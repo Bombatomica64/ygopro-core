@@ -10,11 +10,15 @@
 // Due to longjmp behaviour, we must build Lua as C++ to avoid UB
 #include <cstdio> //std::snprintf
 #include <list>
+#include <memory> //std::unique_ptr
+#include <string>
 #include <type_traits> //std::is_integral_v, std::is_enum_v, std::underlying_type_t
 #include <unordered_map>
+#include <unordered_set>
 #include <utility> //std::forward
 #include <vector>
 #include "common.h"
+#include "lua_baseline.h"
 #include "lua_obj.h"
 #include "ocgapi_types.h"
 #include "scriptlib.h"
@@ -56,6 +60,8 @@ public:
 	lua_invalid deleted;
 	int weak_lua_references;
 	int loaded_scripts_table;
+	std::vector<uint32_t> loaded_classes; // not part of the baseline
+	int script_errors{};
 
 	interpreter(duel* pd, const OCG_DuelOptions& options, bool& valid_lua_lib);
 	~interpreter();
@@ -67,6 +73,15 @@ public:
 	void register_obj(lua_obj* obj, const char* tablename, bool weak);
 
 	void collect(bool full = false);
+
+	// See lua_baseline, once captured the chunks of the scripts loaded afterwards are kept to be executed again
+	void capture_baseline();
+	void restore_baseline(const std::vector<uint32_t>& classes_to_drop);
+	// Loads the card classes and adds them to the baseline, fails if doing so had side effects in the lua state
+	bool retain_classes(const std::vector<uint32_t>& classes);
+	void collect_after_reset();
+	void set_ref_object(int32_t ref_handle, lua_obj* obj);
+	std::vector<group*> release_groups(const std::unordered_set<group*>& groups);
 
 	bool load_script(const char* buffer, int len = 0, const char* script_name = nullptr);
 	bool load_card_script(uint32_t code);
@@ -106,6 +121,18 @@ public:
 	inline bool ret_fail(const char* message);
 	inline bool ret_fail(const char* message, bool error);
 	inline int call_lua(lua_State* L, int nargs, int nresults);
+private:
+	struct cached_chunk {
+		std::string content;
+		int index;
+	};
+	bool push_chunk(const char* buffer, size_t len, const char* script_name);
+
+	std::unique_ptr<lua_baseline> baseline;
+	std::unordered_map<std::string, cached_chunk> chunks;
+	int chunks_table{};
+	int heap_size_after_collection{}; // in KB
+public:
 
 	static void pushobject(lua_State* L, lua_obj* obj);
 	static void pushobject(lua_State* L, int32_t lua_ptr);

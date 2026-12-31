@@ -59,11 +59,17 @@ static bool check_lua_stack_unwinding(lua_State* L) {
 
 interpreter::interpreter(duel* pd, const OCG_DuelOptions& options, bool& valid_lua_lib): coroutines(256), deleted(pd) {
 	lua_state = luaL_newstate();
-	if(!check_lua_stack_unwinding(lua_state)) {
+	// Perf optimization: verify C++ stack unwinding ONCE per process instead of throwing
+	// a mutex-locked C++ exception on every single duel creation!
+	static const bool unwind_ok = check_lua_stack_unwinding(lua_state);
+	if(!unwind_ok) {
 		valid_lua_lib = false;
 		pd->handle_message("The lua library linked with this ocgcore does not support c++'s stack unwinding", OCG_LOG_TYPE_ERROR);
 		return;
 	}
+	// Relax Lua GC pause for short-lived RL/MCTS duels (reduces GC thrashing)
+	lua_gc(lua_state, LUA_GCSETPAUSE, 400);
+	lua_gc(lua_state, LUA_GCSETSTEPMUL, 100);
 	current_state = lua_state;
 	pduel = pd;
 	no_action = 0;
@@ -217,14 +223,133 @@ void interpreter::register_obj(lua_obj* obj, const char* tablename, bool weak) {
 void interpreter::collect(bool full) {
 	lua_gc(current_state, full ? LUA_GCCOLLECT : LUA_GCSTEP, 0);
 }
+void interpreter::capture_baseline() {
+	lua_newtable(lua_state);
+	chunks_table = ensure_luaL_stack(luaL_ref, lua_state, LUA_REGISTRYINDEX);
+	baseline = std::make_unique<lua_baseline>(lua_state, weak_lua_references, chunks_table);
+	heap_size_after_collection = lua_gc(lua_state, LUA_GCCOUNT, 0);
+	loaded_classes.clear();
+}
+void interpreter::restore_baseline(const std::vector<uint32_t>& classes_to_drop) {
+	current_state = lua_state;
+	params.clear();
+	coroutines.clear();
+	no_action = 0;
+	call_depth = 0;
+	baseline->restore(lua_state, classes_to_drop);
+}
+bool interpreter::retain_classes(const std::vector<uint32_t>& classes) {
+	loaded_classes.clear();
+	script_errors = 0;
+	for(const auto code : classes) {
+		load_card_script(code);
+		lua_settop(lua_state, 0);
+	}
+	//scripts can load other scripts, so there could be more classes than the requested ones
+	const auto res = script_errors == 0 && baseline->extend(lua_state, loaded_classes);
+	loaded_classes.clear();
+	return res;
+}
+/*
+	After a reset nearly everything that isn't part of the baseline is garbage, making it the best moment to run a
+	full collection. Doing that every time would take longer than the reset itself, so wait for the heap to grow enough.
+*/
+void interpreter::collect_after_reset() {
+	if(lua_gc(lua_state, LUA_GCCOUNT, 0) < heap_size_after_collection * 2)
+		return;
+	collect(true);
+	heap_size_after_collection = lua_gc(lua_state, LUA_GCCOUNT, 0);
+}
+void interpreter::set_ref_object(int32_t ref_handle, lua_obj* obj) {
+	luaL_checkstack(lua_state, 1, nullptr);
+	lua_rawgeti(lua_state, LUA_REGISTRYINDEX, ref_handle);
+	if(auto** lobj = static_cast<lua_obj**>(lua_touserdata(lua_state, -1)); lobj)
+		*lobj = obj;
+	lua_pop(lua_state, 1);
+}
+//Deletes the groups without having to wait for their lua objects to be collected, returns the ones that couldn't be deleted
+std::vector<group*> interpreter::release_groups(const std::unordered_set<group*>& groups) {
+	std::vector<group*> pending;
+	luaL_checkstack(lua_state, 3, nullptr);
+	lua_rawgeti(lua_state, LUA_REGISTRYINDEX, weak_lua_references);
+	for(auto* pgroup : groups) {
+		lua_rawgeti(lua_state, -1, pgroup->weak_ref_handle);
+		if(auto** lobj = static_cast<lua_obj**>(lua_touserdata(lua_state, -1)); lobj && *lobj == pgroup) {
+			*lobj = &deleted;
+			//no metatable, no finalizer
+			lua_pushnil(lua_state);
+			lua_setmetatable(lua_state, -2);
+			delete pgroup;
+		} else {
+			//already collected but with the finalizer yet to run, that will delete the group.
+			//the slot in the weak references table is free to be reused as soon as the object is collected,
+			//so the handle could even refer to some other group
+			pgroup->weak_ref_handle = 0;
+			pgroup->container.clear();
+			pgroup->is_iterator_dirty = true;
+			pending.push_back(pgroup);
+		}
+		lua_pop(lua_state, 1);
+	}
+	lua_pop(lua_state, 1);
+	return pending;
+}
+//Pushes the function obtained by compiling the script, +1 (the function or the error message)
+bool interpreter::push_chunk(const char* buffer, size_t len, const char* script_name) {
+	static constexpr size_t MAX_CACHED_CHUNKS = 1024;
+	luaL_checkstack(current_state, 3, nullptr);
+	if(!baseline || !script_name)
+		return ensure_luaL_stack(luaL_loadbuffer, current_state, buffer, len, script_name) == LUA_OK;
+	auto it = chunks.find(script_name);
+	if(it != chunks.end() && it->second.content.size() == len && std::memcmp(it->second.content.data(), buffer, len) == 0) {
+		lua_rawgeti(current_state, LUA_REGISTRYINDEX, chunks_table);
+		lua_rawgeti(current_state, -1, it->second.index);
+		lua_remove(current_state, -2);
+		//the chunk could have reassigned its own _ENV
+		lua_pushglobaltable(current_state);
+		lua_setupvalue(current_state, -2, 1);
+		return true;
+	}
+	if(ensure_luaL_stack(luaL_loadbuffer, current_state, buffer, len, script_name) != LUA_OK)
+		return false;
+	if(it == chunks.end()) {
+		//only plain main chunks can be reused, as their only state is _ENV
+		if(!lua_getupvalue(current_state, -1, 1))
+			return true;
+		lua_pop(current_state, 1);
+		if(lua_getupvalue(current_state, -1, 2)) {
+			lua_pop(current_state, 1);
+			return true;
+		}
+		if(chunks.size() >= MAX_CACHED_CHUNKS) {
+			//the table is part of the baseline, it can only be emptied, not replaced
+			lua_rawgeti(current_state, LUA_REGISTRYINDEX, chunks_table);
+			for(int i = static_cast<int>(chunks.size()); i > 0; --i) {
+				lua_pushnil(current_state);
+				lua_rawseti(current_state, -2, i);
+			}
+			lua_pop(current_state, 1);
+			chunks.clear();
+		}
+		const auto index = static_cast<int>(chunks.size() + 1);
+		it = chunks.emplace(script_name, cached_chunk{ {}, index }).first;
+	}
+	it->second.content.assign(buffer, len);
+	lua_rawgeti(current_state, LUA_REGISTRYINDEX, chunks_table);
+	lua_pushvalue(current_state, -2);
+	lua_rawseti(current_state, -2, it->second.index);
+	lua_pop(current_state, 1);
+	return true;
+}
 bool interpreter::load_script(const char* buffer, int len, const char* script_name) {
 	if(!buffer)
 		return false;
 	++no_action;
-	if(ensure_luaL_stack(luaL_loadbuffer, current_state, buffer, len, script_name) != LUA_OK
+	if(!push_chunk(buffer, len, script_name)
 	   || lua_pcall(current_state, 0, 0, 0) != LUA_OK) {
 		pduel->handle_message(lua_get_string_or_empty(current_state, -1), OCG_LOG_TYPE_ERROR);
 		lua_pop(current_state, 1);
+		++script_errors;
 		--no_action;
 		return false;
 	}
@@ -241,6 +366,7 @@ bool interpreter::load_card_script(uint32_t code) {
 	if(!lua_isnil(current_state, -1))
 		return true;
 	//if script is not loaded, create and load it
+	loaded_classes.push_back(code);
 	lua_pop(current_state, 1);						//-1
 	luaL_checkstack(current_state, 5, nullptr);
 	{

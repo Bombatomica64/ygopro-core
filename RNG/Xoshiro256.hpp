@@ -41,6 +41,8 @@ public:
 		return result;
 	}
 
+	constexpr const StateType& state() const noexcept { return s; }
+
 	// NOTE: std::shuffle requires these.
 	using result_type = ResultType;
 	static constexpr ResultType min() noexcept { return ResultType(0U); }

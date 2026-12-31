@@ -30,6 +30,18 @@ OCGAPI void OCG_GetVersion(int* major, int* minor);
 /*** DUEL CREATION AND DESTRUCTION ***/
 OCGAPI int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr);
 OCGAPI void OCG_DestroyDuel(OCG_Duel ocg_duel);
+/*
+	Equivalent to destroying the duel, creating a new one with the passed options and loading again all
+	the scripts that were passed to OCG_LoadScript before the first card was added, but way faster since
+	the lua state is kept and rolled back. Cards have to be added again and OCG_StartDuel called again.
+	- The scripts mentioned above (constant.lua, utility.lua...) MUST NOT be loaded again by the caller.
+	- The first reset of a duel is slow, as it's the one preparing the state later resets roll back to. The same
+	  happens when scriptReader, payload2, flags, team1, team2 or enableUnsafeLibraries change between resets.
+	- Must not be called from inside one of the callbacks.
+	Returns an OCG_DuelCreationStatus, on failure the duel is left untouched.
+*/
+#define OCG_HAS_RESET_DUEL 1
+OCGAPI int OCG_ResetDuel(OCG_Duel ocg_duel, const OCG_DuelOptions* options_ptr);
 OCGAPI void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr);
 OCGAPI void OCG_StartDuel(OCG_Duel ocg_duel);
 

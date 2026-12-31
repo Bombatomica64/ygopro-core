@@ -4,21 +4,30 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#include <algorithm> //std::none_of, std::sort
 #include <array>
 #include <cstring> //std::memcpy
+#include <utility> //std::exchange, std::move
 #include "card.h"
 #include "duel.h"
 #include "effect.h"
 #include "field.h"
 #include "interpreter.h"
 
+/*
+	What a duel looks like after having loaded the bootstrap scripts. Those scripts (e.g. proc_workaround.lua)
+	register global effects, that have to be there in the next duels as well.
+*/
+struct duel_baseline {
+	OCG_DuelOptions options;
+	field_info infos;
+	int32_t temp_card_ref;
+	std::vector<effect> effects; // sorted by id
+};
 duel::duel(const OCG_DuelOptions& options, bool& valid_lua_lib) :
-	random({ options.seed[0], options.seed[1], options.seed[2], options.seed[3] }),
-	read_card_callback(options.cardReader), read_script_callback(options.scriptReader),
-	handle_message_callback(options.logHandler), read_card_done_callback(options.cardReaderDone),
-	read_card_payload(options.payload1), read_script_payload(options.payload2),
-	handle_message_payload(options.payload3), read_card_done_payload(options.payload4)
+	random({ options.seed[0], options.seed[1], options.seed[2], options.seed[3] })
 {
+	set_options(options);
 	lua = new interpreter(this, options, valid_lua_lib);
 	if(!valid_lua_lib)
 		return;
@@ -26,6 +35,20 @@ duel::duel(const OCG_DuelOptions& options, bool& valid_lua_lib) :
 	game_field->temp_card = new_card(0);
 }
 duel::~duel() {
+	clear_objects();
+}
+void duel::set_options(const OCG_DuelOptions& options) {
+	random = RNG::Xoshiro256StarStar({ options.seed[0], options.seed[1], options.seed[2], options.seed[3] });
+	read_card_callback = options.cardReader;
+	read_script_callback = options.scriptReader;
+	handle_message_callback = options.logHandler;
+	read_card_done_callback = options.cardReaderDone;
+	read_card_payload = options.payload1;
+	read_script_payload = options.payload2;
+	handle_message_payload = options.payload3;
+	read_card_done_payload = options.payload4;
+}
+void duel::clear_objects() {
 	for(auto& pcard : cards)
 		delete pcard;
 	for(auto& pgroup : groups) {
@@ -39,6 +62,178 @@ duel::~duel() {
 	// TODO: this should actually be an assertion as no group should outlive the lua state
 	for(auto& pgroup : groups)
 		delete pgroup;
+	cards.clear();
+	groups.clear();
+	effects.clear();
+	game_field = nullptr;
+	lua = nullptr;
+}
+static bool operator==(const OCG_Player& lhs, const OCG_Player& rhs) {
+	return lhs.startingLP == rhs.startingLP && lhs.startingDrawCount == rhs.startingDrawCount && lhs.drawCountPerTurn == rhs.drawCountPerTurn;
+}
+// Description of the parts of the field that can be changed by registering global effects
+static std::vector<uint64_t> get_field_signature(const field& game_field) {
+	std::vector<uint64_t> ret;
+	const auto& effects = game_field.effects;
+	const auto& core = game_field.core;
+	for(auto* container : { &effects.aura_effect, &effects.ignition_effect, &effects.activate_effect, &effects.trigger_o_effect,
+							&effects.trigger_f_effect, &effects.quick_o_effect, &effects.quick_f_effect, &effects.continuous_effect }) {
+		ret.push_back(container->size());
+		for(const auto& [code, peffect] : *container)
+			ret.push_back((static_cast<uint64_t>(code) << 32) | peffect->id);
+	}
+	for(auto* container : { &effects.pheff, &effects.cheff, &effects.rechargeable, &effects.spsummon_count_eff }) {
+		std::set<uint32_t> ids;
+		for(auto* peffect : *container)
+			ids.insert(peffect->id);
+		ret.push_back(ids.size());
+		ret.insert(ret.end(), ids.begin(), ids.end());
+	}
+	ret.insert(ret.end(), { effects.indexer.size(), effects.oath.size(), effects.disable_check_set.size(), effects.grant_effect.unsorted.size() });
+	ret.insert(ret.end(), { core.global_flag, core.duel_options, core.effect_count_code.size(), core.effect_count_code_duel.size(),
+			   core.effect_count_code_chain.size(), core.units.size(), core.subunits.size(), core.reseted_effects.size() });
+	ret.insert(ret.end(), { core.summon_counter.size(), core.normalsummon_counter.size(), core.spsummon_counter.size(),
+			   core.flipsummon_counter.size(), core.attack_counter.size(), core.chain_counter.size() });
+	ret.insert(ret.end(), { core.queue_event.size(), core.instant_event.size(), core.point_event.size(), core.single_event.size() });
+	const auto& temp_card = *game_field.temp_card;
+	ret.insert(ret.end(), { temp_card.cardid, temp_card.data.code, temp_card.indexer.size(), temp_card.relations.size(), temp_card.relate_effect.size(), temp_card.status });
+	for(const auto& player : game_field.player)
+		ret.insert(ret.end(), { static_cast<uint64_t>(player.lp), static_cast<uint64_t>(player.start_lp), static_cast<uint64_t>(player.start_count), static_cast<uint64_t>(player.draw_count) });
+	return ret;
+}
+void duel::record_bootstrap_script(const char* buffer, uint32_t length, const char* name) {
+	if(!bootstrapping || read_script_depth != 0 || !buffer)
+		return;
+	bootstrap_scripts.push_back({ std::string(buffer, length), name ? name : "", name != nullptr });
+}
+void duel::reset(const OCG_DuelOptions& options) {
+	bootstrapping = false;
+	if(options.cardReader != read_card_callback || options.payload1 != read_card_payload)
+		data_cache.clear();
+	const bool can_restore = [&] {
+		if(!baseline)
+			return false;
+		const auto& old = baseline->options;
+		return old.flags == options.flags && old.team1 == options.team1 && old.team2 == options.team2
+			&& old.scriptReader == options.scriptReader && old.payload2 == options.payload2
+			&& old.enableUnsafeLibraries == options.enableUnsafeLibraries;
+	}();
+	messages.clear();
+	buff.clear();
+	query_buffer.clear();
+	assumes.clear();
+	uncopy.clear();
+	set_options(options);
+	if(can_restore) {
+		// Every retained class makes the following resets slightly slower, start over from time to time if the decks keep changing
+		static constexpr size_t MAX_RETAINED_CLASSES = 1024;
+		const auto new_classes = std::exchange(lua->loaded_classes, {});
+		if(!can_retain_classes || retained_classes + new_classes.size() <= MAX_RETAINED_CLASSES) {
+			lua->loaded_classes = new_classes;
+			restore_baseline(options);
+			if(!can_retain_classes || new_classes.empty())
+				return;
+			if(retain_classes(new_classes)) {
+				retained_classes += new_classes.size();
+				return;
+			}
+			can_retain_classes = false;
+		}
+	}
+	rebuild(options);
+	if(!can_capture_baseline)
+		return;
+	can_capture_baseline = capture_baseline(options);
+	if(!can_capture_baseline)
+		rebuild(options);
+}
+void duel::rebuild(const OCG_DuelOptions& options) {
+	baseline.reset();
+	retained_classes = 0;
+	messages.clear();
+	set_options(options);
+	clear_objects();
+	bool valid_lua_lib = true; // already checked when the duel was created
+	lua = new interpreter(this, options, valid_lua_lib);
+	game_field = new field(this, options);
+	game_field->temp_card = new_card(0);
+	for(const auto& script : bootstrap_scripts)
+		lua->load_script(script.content.data(), static_cast<int>(script.content.size()), script.has_name ? script.name.data() : nullptr);
+}
+// Returns false if the bootstrap scripts did something that can't be replicated, in that case every reset has to go through rebuild
+bool duel::capture_baseline(const OCG_DuelOptions& options) {
+	if(random.state() != RNG::Xoshiro256StarStar::StateType{ options.seed[0], options.seed[1], options.seed[2], options.seed[3] })
+		return false;
+	const auto* temp_card = game_field->temp_card;
+	if(!messages.empty() || !groups.empty() || cards.size() != 1)
+		return false;
+	auto candidate = std::make_unique<duel_baseline>();
+	candidate->options = options;
+	candidate->infos = game_field->infos;
+	candidate->temp_card_ref = temp_card->ref_handle;
+	for(const auto* peffect : effects) {
+		if(peffect->owner != temp_card || (peffect->handler && peffect->handler != temp_card) || peffect->active_handler)
+			return false;
+		candidate->effects.push_back(*peffect);
+	}
+	std::sort(candidate->effects.begin(), candidate->effects.end(), [](const effect& e1, const effect& e2) { return e1.id < e2.id; });
+	lua->collect(true);
+	lua->capture_baseline();
+	const auto signature = get_field_signature(*game_field);
+	baseline = std::move(candidate);
+	restore_baseline(options);
+	return messages.empty() && signature == get_field_signature(*game_field);
+}
+/*
+	The classes used by the previous duel are kept, so that their scripts don't have to be executed again by the next ones.
+	That's only possible if executing them has no side effects, otherwise that has to happen when the first card using them is created.
+*/
+bool duel::retain_classes(const std::vector<uint32_t>& classes) {
+	const auto& infos = game_field->infos;
+	const auto random_state = random.state();
+	const auto effect_count = effects.size();
+	if(!lua->retain_classes(classes))
+		return false;
+	return effects.size() == effect_count && cards.size() == 1 && messages.empty() && random.state() == random_state
+		&& infos.event_id == baseline->infos.event_id && infos.field_id == baseline->infos.field_id
+		&& infos.card_id == baseline->infos.card_id && infos.copy_id == baseline->infos.copy_id
+		&& std::none_of(groups.begin(), groups.end(), [](const group* pgroup) { return pgroup->weak_ref_handle != 0; });
+}
+void duel::restore_baseline(const OCG_DuelOptions& options) {
+	for(auto& pcard : cards) {
+		lua->set_ref_object(pcard->ref_handle, &lua->deleted);
+		delete pcard;
+	}
+	for(auto& peffect : effects) {
+		lua->set_ref_object(peffect->ref_handle, &lua->deleted);
+		delete peffect;
+	}
+	delete game_field;
+	cards.clear();
+	effects.clear();
+	for(auto& pgroup : lua->release_groups(std::exchange(groups, {})))
+		groups.insert(pgroup);
+	lua->restore_baseline(std::exchange(lua->loaded_classes, {}));
+
+	game_field = new field(this, options);
+	auto* temp_card = new card(this);
+	cards.insert(temp_card);
+	game_field->temp_card = temp_card;
+	temp_card->ref_handle = baseline->temp_card_ref;
+	temp_card->cardid = game_field->infos.card_id;
+	lua->set_ref_object(temp_card->ref_handle, temp_card);
+	for(const auto& saved : baseline->effects) {
+		auto* peffect = new effect(saved);
+		effects.insert(peffect);
+		lua->set_ref_object(peffect->ref_handle, peffect);
+		peffect->owner = temp_card;
+		if(!peffect->handler)
+			continue;
+		peffect->handler = temp_card;
+		game_field->add_effect(peffect, saved.effect_owner);
+	}
+	game_field->infos = baseline->infos;
+	lua->collect_after_reset();
 }
 #if defined(__GNUC__) || defined(__clang_analyzer__)
 #pragma GCC diagnostic push

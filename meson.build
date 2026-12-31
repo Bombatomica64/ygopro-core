@@ -30,6 +30,7 @@ ocgcore_src = files([
 	'libduel.cpp',
 	'libeffect.cpp',
 	'libgroup.cpp',
+	'lua_baseline.cpp',
 	'ocgapi.cpp',
 	'operations.cpp',
 	'playerop.cpp',

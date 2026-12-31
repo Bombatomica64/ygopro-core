@@ -8,7 +8,9 @@
 #define DUEL_H_
 
 #include <deque>
+#include <memory> //std::unique_ptr
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility> //std::forward
@@ -23,6 +25,7 @@
 class card;
 class effect;
 class field;
+struct duel_baseline;
 struct loc_info;
 
 struct card_data {
@@ -76,6 +79,13 @@ public:
 	explicit duel(const OCG_DuelOptions& options, bool& valid_lua_lib);
 	~duel();
 	void clear();
+	// Brings the duel to the same state of a newly created one that already loaded the bootstrap scripts
+	void reset(const OCG_DuelOptions& options);
+	// The scripts explicitly loaded before adding any card are the ones that reset() has to preserve
+	void end_bootstrap() {
+		bootstrapping = false;
+	}
+	void record_bootstrap_script(const char* buffer, uint32_t length, const char* name);
 	
 	card* new_card(uint32_t code);
 	template<typename... Args>
@@ -107,9 +117,31 @@ public:
 		handle_message_callback(handle_message_payload, message, type);
 	}
 	inline int read_script(const char* name) {
-		return read_script_callback(read_script_payload, this, name);
+		++read_script_depth;
+		const auto ret = read_script_callback(read_script_payload, this, name);
+		--read_script_depth;
+		return ret;
 	}
 private:
+	struct bootstrap_script {
+		std::string content;
+		std::string name;
+		bool has_name;
+	};
+	void set_options(const OCG_DuelOptions& options);
+	void clear_objects();
+	void rebuild(const OCG_DuelOptions& options);
+	bool capture_baseline(const OCG_DuelOptions& options);
+	void restore_baseline(const OCG_DuelOptions& options);
+	bool retain_classes(const std::vector<uint32_t>& classes);
+
+	std::unique_ptr<duel_baseline> baseline;
+	std::vector<bootstrap_script> bootstrap_scripts;
+	bool bootstrapping{ true };
+	bool can_capture_baseline{ true };
+	bool can_retain_classes{ true };
+	size_t retained_classes{};
+	int read_script_depth{};
 	std::deque<duel_message> messages;
 	RNG::Xoshiro256StarStar random;
 	OCG_DataReader read_card_callback;

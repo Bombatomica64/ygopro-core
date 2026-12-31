@@ -20,18 +20,11 @@ void OCG_GetVersion(int* major, int* minor) {
 		*minor = OCG_VERSION_MINOR;
 }
 
-int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr) {
-	if(out_ocg_duel == nullptr)
-		return OCG_DUEL_CREATION_NO_OUTPUT;
-	auto options = *options_ptr;
-	if(options.cardReader == nullptr) {
-		*out_ocg_duel = nullptr;
+static int validate_options(OCG_DuelOptions& options) {
+	if(options.cardReader == nullptr)
 		return OCG_DUEL_CREATION_NULL_DATA_READER;
-	}
-	if(options.scriptReader == nullptr) {
-		*out_ocg_duel = nullptr;
+	if(options.scriptReader == nullptr)
 		return OCG_DUEL_CREATION_NULL_SCRIPT_READER;
-	}
 	if(options.logHandler == nullptr) {
 		options.logHandler = [](void* /*payload*/, const char* /*string*/, int /*type*/) {};
 		options.payload3 = nullptr;
@@ -42,6 +35,18 @@ int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr) {
 	}
 	if(options.seed[0] == 0 && options.seed[1] == 0 && options.seed[2] == 0 && options.seed[3] == 0)
 		return OCG_DUEL_CREATION_NULL_RNG_SEED;
+	return OCG_DUEL_CREATION_SUCCESS;
+}
+
+int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr) {
+	if(out_ocg_duel == nullptr)
+		return OCG_DUEL_CREATION_NO_OUTPUT;
+	auto options = *options_ptr;
+	if(const auto status = validate_options(options); status != OCG_DUEL_CREATION_SUCCESS) {
+		if(status != OCG_DUEL_CREATION_NULL_RNG_SEED)
+			*out_ocg_duel = nullptr;
+		return status;
+	}
 	bool valid_lua_lib = true;
 	auto* duelPtr = new (std::nothrow) duel(options, valid_lua_lib);
 	if(duelPtr == nullptr)
@@ -59,8 +64,19 @@ void OCG_DestroyDuel(OCG_Duel ocg_duel) {
 		delete static_cast<duel*>(ocg_duel);
 }
 
+int OCG_ResetDuel(OCG_Duel ocg_duel, const OCG_DuelOptions* options_ptr) {
+	if(ocg_duel == nullptr)
+		return OCG_DUEL_CREATION_NO_OUTPUT;
+	auto options = *options_ptr;
+	if(const auto status = validate_options(options); status != OCG_DUEL_CREATION_SUCCESS)
+		return status;
+	static_cast<duel*>(ocg_duel)->reset(options);
+	return OCG_DUEL_CREATION_SUCCESS;
+}
+
 void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr) {
 	auto* pduel = static_cast<duel*>(ocg_duel);
+	pduel->end_bootstrap();
 	auto& game_field = *(pduel->game_field);
 	const auto& info = *info_ptr;
 	if(bit::popcnt(info.loc) > 1)
@@ -105,6 +121,7 @@ void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr) {
 
 void OCG_StartDuel(OCG_Duel ocg_duel) {
 	auto* pduel = static_cast<duel*>(ocg_duel);
+	pduel->end_bootstrap();
 	pduel->game_field->emplace_process<Processors::Startup>();
 }
 
@@ -134,6 +151,7 @@ void OCG_DuelSetResponse(OCG_Duel ocg_duel, const void* buffer, uint32_t length)
 
 int OCG_LoadScript(OCG_Duel ocg_duel, const char* buffer, uint32_t length, const char* name) {
 	auto* pduel = static_cast<duel*>(ocg_duel);
+	pduel->record_bootstrap_script(buffer, length, name);
 	return pduel->lua->load_script(buffer, length, name);
 }
 

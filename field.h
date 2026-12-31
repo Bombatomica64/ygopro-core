@@ -72,7 +72,7 @@ struct chain {
 	effect* triggering_effect;
 	owned_lua<group> target_cards;
 	effect* disable_reason;
-	applied_chain_counter_t* applied_chain_counters;
+	applied_chain_counter_t* applied_chain_counters{ nullptr };
 	opmap opinfos;
 	opmap possibleopinfos;
 	static bool chain_operation_sort(const chain& c1, const chain& c2);
@@ -416,7 +416,7 @@ public:
 		return ret;
 	})();
 	explicit field(duel* pduel, const OCG_DuelOptions& options);
-	~field() = default;
+	~field();
 	void reload_field_info();
 
 	void add_card(uint8_t playerid, card* pcard, uint8_t location, uint8_t sequence, bool pzone = false);

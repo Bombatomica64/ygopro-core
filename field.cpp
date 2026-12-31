@@ -74,6 +74,11 @@ field::field(duel* _pduel, const OCG_DuelOptions& options) :pduel(_pduel), playe
 	nil_event.reason_effect = nullptr;
 	nil_event.reason_player = PLAYER_NONE;
 }
+field::~field() {
+	// Only still there if the duel is destroyed while a chain is being built or resolved
+	for(auto& ch : core.current_chain)
+		delete ch.applied_chain_counters;
+}
 void field::reload_field_info() {
 	auto message = pduel->new_message(MSG_RELOAD_FIELD);
 	message->write<uint32_t>(core.duel_options);
