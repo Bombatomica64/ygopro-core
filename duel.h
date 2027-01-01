@@ -103,6 +103,9 @@ public:
 		}();
 		if(groups.size() > max_groups) {
 			lua->collect();
+			// still in use: collecting again at every new group would free nothing
+			if(groups.size() > max_groups / 2)
+				max_groups = groups.size() * 2;
 		}
 		return pgroup;
 	}

@@ -360,6 +360,13 @@ void duel::redeal_hidden(uint8_t viewer, uint64_t seed, std::vector<uint32_t> kn
 		if(!pcard->relations.empty() || !pcard->relate_effect.empty() || !pcard->counters.empty() || !pcard->equiping_cards.empty() || pcard->equiping_target
 		   || !pcard->effect_target_cards.empty() || !pcard->effect_target_owner.empty() || !pcard->xyz_materials.empty())
 			return true;
+		// an effect put on it during the duel (Soul Exchange on a set monster) would go with it to its new place
+		for(const auto* effects : { &pcard->single_effect, &pcard->field_effect, &pcard->equip_effect, &pcard->target_effect, &pcard->xmaterial_effect }) {
+			for(const auto& [code, peffect] : *effects) {
+				if(peffect->owner != pcard || peffect->reset_flag)
+					return true;
+			}
+		}
 		return std::any_of(core.current_chain.begin(), core.current_chain.end(), [&](const chain& ch) {
 			return ch.triggering_effect->get_handler() == pcard || (ch.target_cards && ch.target_cards->has_card(pcard));
 		});
