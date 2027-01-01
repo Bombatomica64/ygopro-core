@@ -58,7 +58,19 @@ static bool check_lua_stack_unwinding(lua_State* L) {
 }
 
 interpreter::interpreter(duel* pd, const OCG_DuelOptions& options, bool& valid_lua_lib): coroutines(256), deleted(pd) {
-	lua_state = luaL_newstate();
+	// Through new and delete, so that the lua state lives in the memory of its duel
+	lua_state = lua_newstate([](void* /*ud*/, void* ptr, size_t osize, size_t nsize) -> void* {
+		if(nsize == 0) {
+			::operator delete(ptr);
+			return nullptr;
+		}
+		auto* ret = ::operator new(nsize, std::nothrow);
+		if(ret && ptr) {
+			std::memcpy(ret, ptr, std::min(osize, nsize));
+			::operator delete(ptr);
+		}
+		return ret;
+	}, nullptr);
 	// Perf optimization: verify C++ stack unwinding ONCE per process instead of throwing
 	// a mutex-locked C++ exception on every single duel creation!
 	static const bool unwind_ok = check_lua_stack_unwinding(lua_state);
@@ -222,6 +234,9 @@ void interpreter::register_obj(lua_obj* obj, const char* tablename, bool weak) {
 }
 void interpreter::collect(bool full) {
 	lua_gc(current_state, full ? LUA_GCCOLLECT : LUA_GCSTEP, 0);
+}
+void interpreter::relax_gc() {
+	lua_gc(lua_state, LUA_GCSTOP, 0);
 }
 void interpreter::capture_baseline() {
 	lua_newtable(lua_state);

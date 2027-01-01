@@ -10,6 +10,7 @@
 #include "ocgapi.h"
 #include "interpreter.h"
 #include "duel.h"
+#include "duel_heap.h"
 #include "field.h"
 #include "effect.h"
 
@@ -48,11 +49,18 @@ int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr) {
 		return status;
 	}
 	bool valid_lua_lib = true;
-	auto* duelPtr = new (std::nothrow) duel(options, valid_lua_lib);
-	if(duelPtr == nullptr)
+	auto* heap = duel_heap::acquire();
+	duel* duelPtr;
+	{
+		const duel_heap::scope heap_scope(heap);
+		duelPtr = new (std::nothrow) duel(options, valid_lua_lib);
+	}
+	if(duelPtr == nullptr) {
+		duel_heap::release(heap);
 		return OCG_DUEL_CREATION_NOT_CREATED;
+	}
 	if(!valid_lua_lib) {
-		delete duelPtr;
+		OCG_DestroyDuel(duelPtr);
 		return OCG_DUEL_CREATION_INCOMPATIBLE_LUA_API;
 	}
 	*out_ocg_duel = static_cast<OCG_Duel>(duelPtr);
@@ -60,11 +68,36 @@ int OCG_CreateDuel(OCG_Duel* out_ocg_duel, const OCG_DuelOptions* options_ptr) {
 }
 
 void OCG_DestroyDuel(OCG_Duel ocg_duel) {
-	if(ocg_duel)
+	if(!ocg_duel)
+		return;
+	auto* heap = duel_heap::of(ocg_duel);
+	{
+		const duel_heap::scope heap_scope(heap);
 		delete static_cast<duel*>(ocg_duel);
+	}
+	duel_heap::release(heap);
+}
+
+uint32_t OCG_DuelSaveSize(OCG_Duel ocg_duel) {
+	const auto* heap = duel_heap::of(ocg_duel);
+	return heap && heap->can_save() ? static_cast<uint32_t>(heap->used()) : 0;
+}
+
+void OCG_DuelSave(OCG_Duel ocg_duel, void* out) {
+	duel_heap::of(ocg_duel)->save(out);
+}
+
+void OCG_DuelLoad(OCG_Duel ocg_duel, const void* state, uint32_t size) {
+	duel_heap::of(ocg_duel)->load(state, size);
+}
+
+void OCG_DuelRedealHidden(OCG_Duel ocg_duel, uint8_t viewer, uint64_t seed, const uint32_t* known_hand, uint32_t known_count) {
+	const duel_heap::scope heap_scope(ocg_duel);
+	static_cast<duel*>(ocg_duel)->redeal_hidden(viewer, seed, std::vector<uint32_t>(known_hand, known_hand + known_count));
 }
 
 int OCG_ResetDuel(OCG_Duel ocg_duel, const OCG_DuelOptions* options_ptr) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	if(ocg_duel == nullptr)
 		return OCG_DUEL_CREATION_NO_OUTPUT;
 	auto options = *options_ptr;
@@ -75,6 +108,7 @@ int OCG_ResetDuel(OCG_Duel ocg_duel, const OCG_DuelOptions* options_ptr) {
 }
 
 void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->end_bootstrap();
 	auto& game_field = *(pduel->game_field);
@@ -120,12 +154,14 @@ void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr) {
 }
 
 void OCG_StartDuel(OCG_Duel ocg_duel) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->end_bootstrap();
 	pduel->game_field->emplace_process<Processors::Startup>();
 }
 
 int OCG_DuelProcess(OCG_Duel ocg_duel) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->buff.clear();
 	auto flag = OCG_DUEL_STATUS_END;
@@ -137,6 +173,7 @@ int OCG_DuelProcess(OCG_Duel ocg_duel) {
 }
 
 void* OCG_DuelGetMessage(OCG_Duel ocg_duel, uint32_t* length) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->generate_buffer();
 	if(length)
@@ -145,17 +182,20 @@ void* OCG_DuelGetMessage(OCG_Duel ocg_duel, uint32_t* length) {
 }
 
 void OCG_DuelSetResponse(OCG_Duel ocg_duel, const void* buffer, uint32_t length) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->set_response(buffer, length);
 }
 
 int OCG_LoadScript(OCG_Duel ocg_duel, const char* buffer, uint32_t length, const char* name) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	pduel->record_bootstrap_script(buffer, length, name);
 	return pduel->lua->load_script(buffer, length, name);
 }
 
 uint32_t OCG_DuelQueryCount(OCG_Duel ocg_duel, uint8_t team, uint32_t loc) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	if(team > 1)
 		return 0;
@@ -196,6 +236,7 @@ ForceInline void insert_value(std::vector<uint8_t>& vec, T2 val) {
 }
 
 void* OCG_DuelQuery(OCG_Duel ocg_duel, uint32_t* length, const OCG_QueryInfo* info_ptr) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	const auto& info = *info_ptr;
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	if(bit::popcnt(info.loc & ~LOCATION_OVERLAY) != 1)
@@ -223,6 +264,7 @@ void* OCG_DuelQuery(OCG_Duel ocg_duel, uint32_t* length, const OCG_QueryInfo* in
 }
 
 void* OCG_DuelQueryLocation(OCG_Duel ocg_duel, uint32_t* length, const OCG_QueryInfo* info_ptr) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	const auto& info = *info_ptr;
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	auto& buffer = pduel->query_buffer;
@@ -266,6 +308,7 @@ void* OCG_DuelQueryLocation(OCG_Duel ocg_duel, uint32_t* length, const OCG_Query
 }
 
 void* OCG_DuelQueryField(OCG_Duel ocg_duel, uint32_t* length) {
+	const duel_heap::scope heap_scope(ocg_duel);
 	auto* pduel = static_cast<duel*>(ocg_duel);
 	auto& query = pduel->query_buffer;
 	query.clear();

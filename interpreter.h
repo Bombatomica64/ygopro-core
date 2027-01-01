@@ -73,6 +73,8 @@ public:
 	void register_obj(lua_obj* obj, const char* tablename, bool weak);
 
 	void collect(bool full = false);
+	// Waits for the heap to grow a lot more before collecting again
+	void relax_gc();
 
 	// See lua_baseline, once captured the chunks of the scripts loaded afterwards are kept to be executed again
 	void capture_baseline();

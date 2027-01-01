@@ -65,6 +65,7 @@ void duel::clear_objects() {
 	cards.clear();
 	groups.clear();
 	effects.clear();
+	max_groups = 2048;
 	game_field = nullptr;
 	lua = nullptr;
 }
@@ -326,6 +327,126 @@ void duel::set_response(const void* resp, size_t len) {
 		return;
 	std::memcpy(game_field->returns.data.data(), resp, len);
 }
+/*
+	Two hidden cards trade places as objects, so each keeps its own effects, and takes over from the other everything that
+	belongs to the place: where it is, how it lies there, since when, whether it was set this turn.
+*/
+void duel::redeal_hidden(uint8_t viewer, uint64_t seed, std::vector<uint32_t> known_hand) {
+	uint64_t mix = seed;
+	RNG::Xoshiro256StarStar::StateType state;
+	for(auto& word : state) { // splitmix64
+		uint64_t z = (mix += 0x9E3779B97F4A7C15ULL);
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		word = z ^ (z >> 31);
+	}
+	random = RNG::Xoshiro256StarStar(state);
+	auto random_below = [&](size_t n) { return static_cast<size_t>(get_next_integer(0, static_cast<int32_t>(n) - 1)); };
+
+	// What is played from here on is thrown away by the next load, garbage included: collecting it is wasted time.
+	max_groups = 65536;
+	lua->relax_gc();
+
+	auto& core = game_field->core;
+	auto& own_deck = game_field->player[viewer].list_main;
+	auto& other = game_field->player[1 - viewer];
+	if(!core.deck_reversed) {
+		for(size_t i = own_deck.size(); i > 1; --i)
+			std::swap(own_deck[i - 1], own_deck[random_below(i)]);
+		game_field->reset_sequence(viewer, LOCATION_DECK);
+	}
+
+	auto is_tied = [&](card* pcard) { // something already refers to this very card
+		if(!pcard->relations.empty() || !pcard->relate_effect.empty() || !pcard->counters.empty() || !pcard->equiping_cards.empty() || pcard->equiping_target
+		   || !pcard->effect_target_cards.empty() || !pcard->effect_target_owner.empty() || !pcard->xyz_materials.empty())
+			return true;
+		return std::any_of(core.current_chain.begin(), core.current_chain.end(), [&](const chain& ch) {
+			return ch.triggering_effect->get_handler() == pcard || (ch.target_cards && ch.target_cards->has_card(pcard));
+		});
+	};
+	enum kind { MONSTER, FIELD_SPELL, SPELL_TRAP, ANY };
+	auto kind_of = [](const card* pcard) {
+		return (pcard->data.type & TYPE_MONSTER) ? MONSTER : (pcard->data.type & TYPE_FIELD) ? FIELD_SPELL : SPELL_TRAP;
+	};
+	std::vector<card*> cards_in; // the card in each place; places that only take one kind of card come first
+	std::vector<kind> takes;
+	auto add_place = [&](card* pcard, kind k) {
+		if(pcard && pcard->owner == 1 - viewer && !is_tied(pcard)) {
+			cards_in.push_back(pcard);
+			takes.push_back(k);
+		}
+	};
+	for(auto* zone : { &other.list_mzone, &other.list_szone }) {
+		for(auto* pcard : *zone) {
+			// a card set as something it isn't (a monster in the spell & trap zone) stays too: the others can't be there
+			const bool as_itself = pcard && (kind_of(pcard) == MONSTER) == (zone == &other.list_mzone);
+			if(as_itself && pcard->is_position(POS_FACEDOWN) && !pcard->is_extra_deck_monster())
+				add_place(pcard, kind_of(pcard));
+		}
+	}
+	for(auto* pcard : other.list_hand) {
+		if(const auto known = std::find(known_hand.begin(), known_hand.end(), pcard->data.code); known != known_hand.end())
+			known_hand.erase(known);
+		else if(!pcard->is_position(POS_FACEUP) && !pcard->is_affected_by_effect(EFFECT_PUBLIC))
+			add_place(pcard, ANY);
+	}
+	if(!core.deck_reversed) {
+		for(auto* pcard : other.list_main)
+			add_place(pcard, ANY);
+	}
+	auto dealt = cards_in;
+	for(size_t i = 0; i < dealt.size(); ++i) {
+		// uniform among the cards not dealt yet that fit here
+		size_t fitting = 0, chosen = i;
+		for(size_t j = i; j < dealt.size(); ++j) {
+			if((takes[i] == ANY || kind_of(dealt[j]) == takes[i]) && random_below(++fitting) == 0)
+				chosen = j;
+		}
+		std::swap(dealt[i], dealt[chosen]);
+	}
+
+	struct place {
+		card_state current, previous;
+		card::sendto_param_t sendto_param;
+		uint32_t status, fieldid, fieldid_r, unique_fieldid;
+		uint16_t turnid;
+	};
+	std::vector<place> places;
+	for(auto* pcard : cards_in) {
+		places.push_back({ pcard->current, pcard->previous, pcard->sendto_param, pcard->status, pcard->fieldid, pcard->fieldid_r, pcard->unique_fieldid, pcard->turnid });
+	}
+	for(size_t i = 0; i < dealt.size(); ++i) {
+		if(dealt[i] != cards_in[i])
+			cards_in[i]->cancel_field_effect();
+	}
+	for(size_t i = 0; i < dealt.size(); ++i) {
+		auto* pcard = dealt[i];
+		if(pcard == cards_in[i])
+			continue;
+		const auto& to = places[i];
+		auto& list = to.current.location == LOCATION_MZONE ? other.list_mzone : to.current.location == LOCATION_SZONE ? other.list_szone
+			: to.current.location == LOCATION_HAND ? other.list_hand : other.list_main;
+		list[to.current.sequence] = pcard;
+		pcard->current = to.current;
+		pcard->previous = to.previous;
+		pcard->sendto_param = to.sendto_param;
+		pcard->status = to.status;
+		pcard->fieldid = to.fieldid;
+		pcard->fieldid_r = to.fieldid_r;
+		pcard->unique_fieldid = to.unique_fieldid;
+		pcard->turnid = to.turnid;
+	}
+	for(size_t i = 0; i < dealt.size(); ++i) {
+		auto* pcard = dealt[i];
+		if(pcard == cards_in[i])
+			continue;
+		pcard->apply_field_effect();
+		if(pcard->get_status(STATUS_EFFECT_ENABLED)) {
+			pcard->set_status(STATUS_EFFECT_ENABLED, FALSE);
+			pcard->enable_field_effect(true);
+		}
+	}
+}
 // uniform integer distribution
 int32_t duel::get_next_integer(int32_t l, int32_t h) {
 	assert(l <= h);
@@ -344,7 +465,10 @@ const card_data& duel::read_card(uint32_t code) {
 	if(auto search = data_cache.find(code); search != data_cache.end())
 		return search->second;
 	OCG_CardData data{};
-	read_card_callback(read_card_payload, code, &data);
+	{
+		const duel_heap::scope outside(static_cast<duel_heap*>(nullptr));
+		read_card_callback(read_card_payload, code, &data);
+	}
 	auto ret = &(data_cache.emplace(code, data).first->second);
 	read_card_done_callback(read_card_done_payload, &data);
 	return *ret;

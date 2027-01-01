@@ -16,6 +16,7 @@
 #include <utility> //std::forward
 #include <vector>
 #include "common.h"
+#include "duel_heap.h"
 #include "group.h"
 #include "interpreter.h"
 #include "lua_obj.h"
@@ -87,6 +88,10 @@ public:
 	}
 	void record_bootstrap_script(const char* buffer, uint32_t length, const char* name);
 	
+	// Groups alive before the lua garbage collector is asked to help
+	size_t max_groups{ 2048 };
+	void redeal_hidden(uint8_t viewer, uint64_t seed, std::vector<uint32_t> known_hand);
+
 	card* new_card(uint32_t code);
 	template<typename... Args>
 	owned_lua<group> new_group(Args&&... args) {
@@ -96,7 +101,7 @@ public:
 			lua->register_group(pgroup);
 			return owned_lua<group>{pgroup};
 		}();
-		if(groups.size() > 2048) {
+		if(groups.size() > max_groups) {
 			lua->collect();
 		}
 		return pgroup;
@@ -114,10 +119,12 @@ public:
 	duel_message* new_message(uint8_t message);
 	const card_data& read_card(uint32_t code);
 	inline void handle_message(const char* message, OCG_LogTypes type) {
+		const duel_heap::scope outside(static_cast<duel_heap*>(nullptr));
 		handle_message_callback(handle_message_payload, message, type);
 	}
 	inline int read_script(const char* name) {
 		++read_script_depth;
+		const duel_heap::scope outside(static_cast<duel_heap*>(nullptr));
 		const auto ret = read_script_callback(read_script_payload, this, name);
 		--read_script_depth;
 		return ret;

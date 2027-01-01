@@ -45,6 +45,26 @@ OCGAPI int OCG_ResetDuel(OCG_Duel ocg_duel, const OCG_DuelOptions* options_ptr);
 OCGAPI void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr);
 OCGAPI void OCG_StartDuel(OCG_Duel ocg_duel);
 
+/*
+	Save and restore a duel at any point between two calls. The state only fits the very same duel it was taken from, and only
+	until that duel is destroyed. OCG_DuelSaveSize returns 0 if the duel can't be saved (platforms other than linux, compilers
+	whose containers ignore a replaced operator new, or a duel that outgrew its memory). Pointers returned by OCG_DuelGetMessage and the queries are not valid after a load.
+*/
+#define OCG_HAS_SAVE_DUEL 1
+OCGAPI uint32_t OCG_DuelSaveSize(OCG_Duel ocg_duel);
+OCGAPI void OCG_DuelSave(OCG_Duel ocg_duel, void* out);
+OCGAPI void OCG_DuelLoad(OCG_Duel ocg_duel, const void* state, uint32_t size);
+/*
+	Deals again, at random, everything `viewer` can't see: the order of both decks, and which of the opponent's unseen cards are
+	in hand, set on the field or still in the deck. Also changes the seed of the duel, so future coins, dice and draws differ.
+	`known_hand` lists the passcodes `viewer` knows to be in the opponent's hand: those cards stay there.
+	Meant for looking ahead without cheating: save, redeal, play on, load. Call it only while `viewer` is asked for a main phase
+	action, a battle phase action or a chain: the lists behind the other questions point to the cards that would be moved.
+	The opponent's decklist itself is not hidden. A set card stays if something already refers to it (a target, an equip) or if
+	it was set as another kind of card (a monster in the spell & trap zone).
+*/
+OCGAPI void OCG_DuelRedealHidden(OCG_Duel ocg_duel, uint8_t viewer, uint64_t seed, const uint32_t* known_hand, uint32_t known_count);
+
 /*** DUEL PROCESSING AND QUERYING ***/
 OCGAPI int OCG_DuelProcess(OCG_Duel ocg_duel);
 OCGAPI void* OCG_DuelGetMessage(OCG_Duel ocg_duel, uint32_t* length);
